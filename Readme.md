@@ -225,6 +225,43 @@ EPAS defines `playhead` and `duration` as **integer milliseconds** (`-1` when un
 
 The `-1` "unknown" sentinel is always sent as `-1` and is never converted. The version comparison is numeric semver (so `0.10.0` is correctly newer than `0.7.0`). The same mode is used on the unload beacon path.
 
+### Quality-of-service metrics (dropped frames & live latency)
+
+When the eventsink advertises **EPAS >= 0.8.0** as `epasVersion` in its init response, the SDK enriches `heartbeat` and `stopped` events with a `payload` carrying quality-of-service data:
+
+| Field | Events | Source |
+|-------|--------|--------|
+| `droppedFrames` | `heartbeat`, `stopped` | `HTMLVideoElement.getVideoPlaybackQuality().droppedVideoFrames` |
+| `totalFrames` | `heartbeat`, `stopped` | `HTMLVideoElement.getVideoPlaybackQuality().totalVideoFrames` |
+| `liveLatencyMs` | `heartbeat` only | live-latency provider (see below), or a Safari native-HLS fallback |
+
+Behaviour:
+
+- **Gated on the 0.8.0 handshake.** When the eventsink advertises an older `epasVersion` (or omits it, or init fails), `heartbeat` and `stopped` stay **byte-for-byte identical** to pre-0.8.0 — no `payload` is added to heartbeats and `stopped` keeps just `{ "reason": ... }`. The comparison is numeric semver, same as the units handshake above.
+- **Dropped/total frames** are read from [`getVideoPlaybackQuality()`](https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/getVideoPlaybackQuality) when the element exposes it, and reported as **session running totals that never decrease** — if the underlying counters reset (e.g. a source change), the previous peak is carried over. They reset on each new session / `load()`. The fields are omitted when the API is unavailable or reports non-numeric values.
+- **`liveLatencyMs`** is only added to heartbeats, never to `stopped`.
+- The heartbeat `payload` is **omitted entirely** when there is nothing to report.
+
+#### Live latency provider
+
+Latency figures live in your streaming library, not on the `<video>` element, so provide a function returning the current live-edge latency in **milliseconds**. It is called (inside a `try/catch`) on every heartbeat; a value is sent as `liveLatencyMs` only when it is finite and `>= 0` (rounded to an integer). Pass `null` to clear it.
+
+```ts
+// hls.js — `hls.latency` is the current latency in SECONDS, so convert to ms:
+analytics.setLiveLatencyProvider(() => hls.latency * 1000);
+
+// dash.js — `getCurrentLiveLatency()` returns SECONDS:
+analytics.setLiveLatencyProvider(() => player.getCurrentLiveLatency() * 1000);
+
+// Shaka Player — `getStats().liveLatency` is in SECONDS:
+analytics.setLiveLatencyProvider(() => player.getStats().liveLatency * 1000);
+
+// Clear the provider:
+analytics.setLiveLatencyProvider(null);
+```
+
+When **no** provider is set, the SDK falls back to a heuristic for **Safari's native HLS** playback: if the element exposes the WebKit-only [`getStartDate()`](https://developer.apple.com/documentation/webkitjs/htmlmediaelement/1632491-getstartdate) and the stream is live (`duration === Infinity`), latency is computed as `Date.now() - (startDate + currentTime * 1000)` (omitted when negative). This covers Safari, where no JS streaming library — and therefore no provider — is involved.
+
 ### Unload-time delivery (page close / reload)
 
 When the page is closed or reloaded mid-session, the SDK delivers the final `stopped` event (`reason: "aborted"`) over [`navigator.sendBeacon`](https://developer.mozilla.org/en-US/docs/Web/API/Navigator/sendBeacon) instead of a normal fetch. The beacon is sent as a `text/plain` JSON body with **no `X-EPAS-*` headers**, which keeps it a CORS "simple request" so the browser does not issue a preflight — a preflight is dropped while the page unloads, which is why the `stopped` event was previously lost. The eventsink reads the event from the JSON body (`body.event`), so this is a fully supported way to send unload-time events.
@@ -305,6 +342,7 @@ High-level API that automatically listens to `HTMLVideoElement` events.
 | `reportWarning(payload)` | Report a non-fatal warning |
 | `reportMetadata(payload)` | Report metadata (content info, device info, etc.) |
 | `reportStop()` | Report that playback was stopped by the user |
+| `setLiveLatencyProvider(fn)` | Supply a `() => number \| undefined` returning live-edge latency in ms, sent as `liveLatencyMs` on heartbeats (EPAS >= 0.8.0). Pass `null` to clear it. See [QoS metrics](#quality-of-service-metrics-dropped-frames--live-latency). |
 | `deinit()` | Stop heartbeat and remove event listeners (keeps instance reusable) |
 | `destroy()` | Fully tear down the instance |
 
@@ -357,8 +395,11 @@ import type {
   IPlayerAnalyticsConnectorInitOptions,
   IPlayerAnalyticsInitOptions,
   TAnalyticsSendError,
+  TLiveLatencyProvider,
   TOnSendError,
   TPlayerAnalyticsEvent,
+  TQosFrames,
+  TQosHeartbeatPayload,
 } from "@eyevinn/player-analytics-client-sdk-web";
 ```
 
@@ -367,8 +408,11 @@ import type {
 | `IPlayerAnalyticsConnectorInitOptions` | Options passed to `PlayerAnalyticsConnector.init()` — `{ sessionId?, shardId?, heartbeatInterval? }` |
 | `IPlayerAnalyticsInitOptions` | Options passed to `PlayerAnalytics.initiateAnalyticsReporter()` — same shape as above |
 | `TAnalyticsSendError` | `{ status?: number; statusText?: string; message: string }` — `status`/`statusText` are set on HTTP errors, absent on network errors |
+| `TLiveLatencyProvider` | `(() => number \| undefined) \| null` — argument to `setLiveLatencyProvider()` (see [QoS metrics](#quality-of-service-metrics-dropped-frames--live-latency)) |
 | `TOnSendError` | `(error: TAnalyticsSendError, event: TPlayerAnalyticsEvent) => void` |
 | `TPlayerAnalyticsEvent` | Union of all EPAS event types — re-exported from [`@eyevinn/player-analytics-specification`](https://github.com/Eyevinn/player-analytics-specification) |
+| `TQosFrames` | `{ droppedFrames?: number; totalFrames?: number }` — the QoS frame counts added to `heartbeat`/`stopped` payloads (EPAS >= 0.8.0) |
+| `TQosHeartbeatPayload` | `TQosFrames & { liveLatencyMs?: number }` — the full QoS `heartbeat` payload |
 
 ## Development
 

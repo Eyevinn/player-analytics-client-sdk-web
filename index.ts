@@ -8,9 +8,12 @@ export {
   IPlayerAnalyticsConnectorInitOptions,
 } from "./src/PlayerAnalyticsConnector";
 
+export type { TAnalyticsSendError, TOnSendError } from "./src/utils/Reporter";
+
 export type {
-  TAnalyticsSendError,
-  TOnSendError,
-} from "./src/utils/Reporter";
+  TLiveLatencyProvider,
+  TQosHeartbeatPayload,
+  TQosFrames,
+} from "./src/utils/qos";
 
 export type { TPlayerAnalyticsEvent } from "@eyevinn/player-analytics-specification";

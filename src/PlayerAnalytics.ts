@@ -56,6 +56,16 @@ export class PlayerAnalytics implements PlayerAnalyticsClientModule {
     return { sessionId: generatedSessionId, heartbeatInterval, isInitiated };
   }
 
+  /**
+   * Whether the eventsink advertised an EPAS version that understands the QoS
+   * heartbeat/stopped payload (>= MIN_QOS_EPAS_VERSION). The connector reads
+   * this to decide whether to sample and attach QoS data. False before init
+   * resolves and after destroy().
+   */
+  public isQosMode(): boolean {
+    return this.analyticsReporter ? this.analyticsReporter.isQosMode : false;
+  }
+
   private ensureReporter(): boolean {
     if (!this.analyticsReporter) {
       console.warn(
