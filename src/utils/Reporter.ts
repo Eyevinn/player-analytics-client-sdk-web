@@ -5,6 +5,7 @@ import {
 import {
   EPAS_VERSION,
   HEARTBEAT_INTERVAL,
+  MIN_QOS_EPAS_VERSION,
   MIN_SDK_EPAS_VERSION,
   SDK_NAME,
   SDK_VERSION,
@@ -59,6 +60,14 @@ export class Reporter {
   // or init runs in debug mode — see doInit(). Applies to both the normal
   // dispatch path and the unload beacon, since both go through buildPayload().
   private modernMode = false;
+  // "QoS" mode: the eventsink advertised an EPAS version >= MIN_QOS_EPAS_VERSION
+  // (0.8.0) in its init response, so heartbeat/stopped events may carry the QoS
+  // payload (droppedFrames/totalFrames, plus liveLatencyMs on heartbeat). Stays
+  // false (byte-identical heartbeat/stopped) when the eventsink advertises an
+  // older version, omits `epasVersion`, or init runs in debug mode. The
+  // connector reads this via PlayerAnalytics.isQosMode() to decide whether to
+  // sample and attach QoS data — see doInit().
+  private qosMode = false;
 
   constructor(options: IReporterOptions) {
     this.debug = options.debug ?? false;
@@ -75,6 +84,13 @@ export class Reporter {
 
   public get isInitiated(): boolean {
     return this.state === "ready";
+  }
+
+  // True once the eventsink has advertised EPAS >= MIN_QOS_EPAS_VERSION in its
+  // init response. The connector gates QoS sampling on this so that older sinks
+  // (and debug mode) keep heartbeat/stopped byte-identical to pre-QoS behaviour.
+  public get isQosMode(): boolean {
+    return this.qosMode;
   }
 
   public async init(sessionId?: string): Promise<Record<string, unknown>> {
@@ -146,6 +162,11 @@ export class Reporter {
       this.modernMode = isEpasVersionAtLeast(
         initResponseJson.epasVersion,
         MIN_SDK_EPAS_VERSION
+      );
+      // Enable QoS enrichment only for sinks that understand the 0.8.0 payload.
+      this.qosMode = isEpasVersionAtLeast(
+        initResponseJson.epasVersion,
+        MIN_QOS_EPAS_VERSION
       );
 
       if ((this.state as ReporterState) === "destroyed") {

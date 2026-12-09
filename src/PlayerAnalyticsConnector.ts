@@ -6,14 +6,29 @@ import {
 import { PlayerAnalytics } from "./PlayerAnalytics";
 import { TOnSendError } from "./utils/Reporter";
 import {
+  QosTracker,
+  TLiveLatencyProvider,
+  TQosHeartbeatPayload,
+} from "./utils/qos";
+import {
   TBaseEvent,
   TBitrateChangedEventPayload,
   TErrorEventPayload,
   TEventType,
+  THeartbeatEvent,
   TMetadataEventPayload,
   TWarningEventPayload,
   UUID,
 } from "@eyevinn/player-analytics-specification";
+
+// The stopped event's QoS-enriched payload: the spec's `{ reason }` plus the
+// optional frame counts. Structurally assignable to TStoppedEvent["payload"],
+// so an event built with it stays a valid TStoppedEvent.
+type TStoppedQosPayload = {
+  reason: string;
+  droppedFrames?: number;
+  totalFrames?: number;
+};
 
 export interface IPlayerAnalyticsConnectorInitOptions {
   sessionId?: string;
@@ -61,6 +76,11 @@ export class PlayerAnalyticsConnector {
   // one playbackState() uses.
   private lastPlayhead = -1;
 
+  // Samples dropped/total frames and live latency for heartbeat/stopped events.
+  // Only consulted when the eventsink has opted into the QoS payload (EPAS
+  // >= MIN_QOS_EPAS_VERSION); see PlayerAnalytics.isQosMode().
+  private qos = new QosTracker();
+
   constructor(eventsinkUrl: string, debug?: boolean, onError?: TOnSendError) {
     this.eventsinkUrl = eventsinkUrl;
     this.playerAnalytics = new PlayerAnalytics(
@@ -74,6 +94,7 @@ export class PlayerAnalyticsConnector {
     this.sessionId = options.sessionId;
     this.initCalled = true;
     this.stoppedReported = false;
+    this.qos.reset();
     const currentGeneration = ++this.initGeneration;
 
     const initPromise = this.playerAnalytics.initiateAnalyticsReporter({
@@ -111,8 +132,10 @@ export class PlayerAnalyticsConnector {
 
   public load(player: HTMLVideoElement) {
     this.player = player;
-    // Start a fresh session with no carried-over pre-seek playhead.
+    // Start a fresh session with no carried-over pre-seek playhead or QoS
+    // running totals.
     this.lastPlayhead = -1;
+    this.qos.reset();
     this.playerAnalytics.loading({
       event: "loading",
       ...this.playbackState(),
@@ -301,11 +324,76 @@ export class PlayerAnalyticsConnector {
       return;
     }
     this.heartbeatIntervalTimer = setInterval(() => {
-      this.playerAnalytics.heartbeat({
+      // Build as a typed variable (not an object literal passed inline) so the
+      // optional QoS `payload`, which THeartbeatEvent does not declare, is not
+      // rejected by excess-property checking. The object stays assignable to
+      // THeartbeatEvent, so the wire contract is unchanged.
+      const heartbeat: THeartbeatEvent & { payload?: TQosHeartbeatPayload } = {
         event: "heartbeat",
         ...this.playbackState(),
-      });
+      };
+      const payload = this.buildHeartbeatQosPayload();
+      if (payload) {
+        heartbeat.payload = payload;
+      }
+      this.playerAnalytics.heartbeat(heartbeat);
     }, this.heartbeatInterval);
+  }
+
+  /**
+   * Assemble the QoS payload for a heartbeat, or undefined when there is nothing
+   * to report (so the `payload` key is omitted entirely). Returns undefined
+   * whenever the eventsink has not opted into the QoS payload, keeping heartbeats
+   * byte-identical to pre-QoS behaviour.
+   */
+  private buildHeartbeatQosPayload(): TQosHeartbeatPayload | undefined {
+    if (!this.playerAnalytics.isQosMode()) {
+      return undefined;
+    }
+    const payload: TQosHeartbeatPayload = {};
+    const frames = this.qos.frames(this.player);
+    if (frames.droppedFrames !== undefined) {
+      payload.droppedFrames = frames.droppedFrames;
+    }
+    if (frames.totalFrames !== undefined) {
+      payload.totalFrames = frames.totalFrames;
+    }
+    const liveLatencyMs = this.qos.liveLatencyMs(this.player);
+    if (liveLatencyMs !== undefined) {
+      payload.liveLatencyMs = liveLatencyMs;
+    }
+    return Object.keys(payload).length > 0 ? payload : undefined;
+  }
+
+  /**
+   * Build a stopped-event payload for the given reason, enriched with QoS frame
+   * counts when the eventsink has opted in (no live latency on stopped). When
+   * QoS is off this returns just `{ reason }`, keeping stopped byte-identical to
+   * pre-QoS behaviour.
+   */
+  private buildStoppedPayload(reason: string): TStoppedQosPayload {
+    const payload: TStoppedQosPayload = { reason };
+    if (this.playerAnalytics.isQosMode()) {
+      const frames = this.qos.frames(this.player);
+      if (frames.droppedFrames !== undefined) {
+        payload.droppedFrames = frames.droppedFrames;
+      }
+      if (frames.totalFrames !== undefined) {
+        payload.totalFrames = frames.totalFrames;
+      }
+    }
+    return payload;
+  }
+
+  /**
+   * Supply a function returning the current live-stream latency in
+   * milliseconds, sent as `liveLatencyMs` on each heartbeat once the eventsink
+   * opts into the QoS payload. Wire your streaming library's latency metric, e.g.
+   * `setLiveLatencyProvider(() => hls.latency * 1000)`. Pass null to clear it;
+   * with no provider the SDK falls back to a Safari native-HLS heuristic.
+   */
+  public setLiveLatencyProvider(provider: TLiveLatencyProvider): void {
+    this.qos.setLiveLatencyProvider(provider);
   }
 
   private stopInterval() {
@@ -345,10 +433,11 @@ export class PlayerAnalyticsConnector {
     // own unload path uses means setting `stoppedReported` here lets
     // flushStoppedOnUnload() short-circuit without losing the event, so
     // exactly one stopped is delivered.
+    const payload = this.buildStoppedPayload("aborted");
     this.playerAnalytics.stoppedViaBeacon({
       event: "stopped",
       ...this.playbackState(),
-      payload: { reason: "aborted" },
+      payload,
     });
   }
 
@@ -362,10 +451,11 @@ export class PlayerAnalyticsConnector {
       ...this.playbackState(),
       payload: error,
     });
+    const payload = this.buildStoppedPayload("error");
     this.playerAnalytics.stopped({
       event: "stopped",
       ...this.playbackState(),
-      payload: { reason: "error" },
+      payload,
     });
     this.stoppedReported = true;
     this.stopInterval();
@@ -482,10 +572,11 @@ export class PlayerAnalyticsConnector {
     }
     this.stoppedReported = true;
     this.stopInterval();
+    const payload = this.buildStoppedPayload("aborted");
     this.playerAnalytics.stoppedViaBeacon({
       event: "stopped",
       ...this.playbackState(),
-      payload: { reason: "aborted" },
+      payload,
     });
   }
 
