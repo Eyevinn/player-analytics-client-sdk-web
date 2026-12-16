@@ -16,4 +16,8 @@ export type {
   TQosFrames,
 } from "./src/utils/qos";
 
-export type { TPlayerAnalyticsEvent } from "@eyevinn/player-analytics-specification";
+export type {
+  TPlayerAnalyticsEvent,
+  TAudioTrackChangedEventPayload,
+  TTextTrackChangedEventPayload,
+} from "@eyevinn/player-analytics-specification";

@@ -211,6 +211,8 @@ When you call `analytics.load(videoElement)` on `PlayerAnalyticsConnector`, the 
 | Buffer recovery | `buffered` |
 | `ended` | `stopped` (`reason: "ended"`) |
 | Page close / reload (`pagehide` / page unload) | `stopped` (`reason: "aborted"`) |
+| `textTracks` change (showing subtitles/captions) | `text_track_changed` (EPAS >= 0.9.0) |
+| `audioTracks` change (Safari / native HLS) | `audio_track_changed` (EPAS >= 0.9.0) |
 
 Hiding the tab (`visibilitychange` → hidden) does **not** end a playing session — since 0.4.0 ([#44](https://github.com/Eyevinn/player-analytics-client-sdk-web/pull/44)) a still-playing session survives a tab switch, so only `pagehide` / page unload triggers the auto `stopped` (`reason: "aborted"`).
 
@@ -261,6 +263,79 @@ analytics.setLiveLatencyProvider(null);
 ```
 
 When **no** provider is set, the SDK falls back to a heuristic for **Safari's native HLS** playback: if the element exposes the WebKit-only [`getStartDate()`](https://developer.apple.com/documentation/webkitjs/htmlmediaelement/1632491-getstartdate) and the stream is live (`duration === Infinity`), latency is computed as `Date.now() - (startDate + currentTime * 1000)` (omitted when negative). This covers Safari, where no JS streaming library — and therefore no provider — is involved.
+
+### Audio & subtitle track changes
+
+When the eventsink advertises **EPAS >= 0.9.0** as `epasVersion` in its init response, the SDK reports which audio and subtitle/caption track is selected, via two events:
+
+| Event | Payload fields |
+|-------|----------------|
+| `text_track_changed` | `enabled` (required `boolean`); when `enabled`, optional `language` (BCP 47), `label`, `kind` (`"subtitles"` \| `"captions"`) |
+| `audio_track_changed` | `enabled` (required `boolean`); when `enabled`, optional `language` (BCP 47), `label` |
+
+Behaviour:
+
+- **Gated on the 0.9.0 handshake.** When the eventsink advertises an older `epasVersion` (or omits it, or init fails), the SDK sends **nothing new** — the wire stays byte-for-byte identical to pre-0.9.0. The comparison is numeric semver, same as the handshakes above.
+- **`enabled: false`** means no track is selected (subtitles off / no audio track). When `false`, **no other field** is sent. No payload ever carries a `null` or empty-string field.
+- **Initial selection** is reported once, right after `loaded`; after that, only a real change is reported (a repeat of the same selection is de-duplicated).
+
+#### Automatic detection (from the `<video>` element)
+
+The SDK watches the element passed to `load(player)`:
+
+- **Subtitles/captions** — from `player.textTracks`. The selected track is the one with `mode === "showing"` (only `kind` `subtitles`/`captions`; `chapters`/`metadata` are ignored). This works for both native tracks and `<track>`-based subtitles added by MSE players.
+- **Audio** — from `player.audioTracks` where it exists (Safari / native HLS). The selected track is the one whose `enabled` is `true`. Where `audioTracks` is not exposed (most MSE setups), **no audio event is sent automatically** — use the manual API below.
+
+#### Manual API (for players that manage their own tracks)
+
+MSE players (hls.js, Shaka, …) switch audio/text off their own track lists, which are not reflected on the `<video>` element. Report those changes yourself:
+
+```ts
+// hls.js
+hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_e, data) => {
+  const track = hls.audioTracks[data.id];
+  analytics.reportAudioTrackChange({
+    enabled: true,
+    language: track.lang,
+    label: track.name,
+  });
+});
+hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, (_e, data) => {
+  if (data.id === -1) {
+    analytics.reportTextTrackChange({ enabled: false });
+    return;
+  }
+  const track = hls.subtitleTracks[data.id];
+  analytics.reportTextTrackChange({
+    enabled: true,
+    language: track.lang,
+    label: track.name,
+    kind: "subtitles",
+  });
+});
+
+// Shaka Player
+player.addEventListener("variantchanged", () => {
+  const audio = player.getVariantTracks().find((t) => t.active);
+  if (audio) {
+    analytics.reportAudioTrackChange({
+      enabled: true,
+      language: audio.language,
+      label: audio.label,
+    });
+  }
+});
+player.addEventListener("textchanged", () => {
+  const text = player.getTextTracks().find((t) => t.active);
+  analytics.reportTextTrackChange(
+    text
+      ? { enabled: true, language: text.language, label: text.label, kind: "subtitles" }
+      : { enabled: false }
+  );
+});
+```
+
+The **first** manual call for a kind turns **off** automatic detection for that kind for the rest of the session, so the two sources never double-count. The same de-duplication applies to manual calls. Omit any field you don't have rather than sending an empty string.
 
 ### Unload-time delivery (page close / reload)
 
@@ -338,6 +413,8 @@ High-level API that automatically listens to `HTMLVideoElement` events.
 | `init(options)` | Connect to eventsink and create a session |
 | `load(videoElement)` | Attach to a video element and start listening for events |
 | `reportBitrateChange(payload)` | Report a bitrate change event |
+| `reportAudioTrackChange(payload)` | Manually report an audio-track change (EPAS >= 0.9.0). Turns off automatic audio detection for the session. See [Audio & subtitle track changes](#audio--subtitle-track-changes). |
+| `reportTextTrackChange(payload)` | Manually report a text-track change (EPAS >= 0.9.0). Turns off automatic text detection for the session. See [Audio & subtitle track changes](#audio--subtitle-track-changes). |
 | `reportError(payload)` | Report a fatal error (also sends a stopped event) |
 | `reportWarning(payload)` | Report a non-fatal warning |
 | `reportMetadata(payload)` | Report metadata (content info, device info, etc.) |
@@ -374,6 +451,8 @@ Each accepts a full EPAS event object.
 | `seeking(data)` | `TSeekingEvent` |
 | `seeked(data)` | `TSeekedEvent` |
 | `bitrateChanged(data)` | `TBitrateChangedEvent` |
+| `audioTrackChanged(data)` | `TAudioTrackChangedEvent` |
+| `textTrackChanged(data)` | `TTextTrackChangedEvent` |
 | `error(data)` | `TErrorEvent` |
 | `warning(data)` | `TWarningEvent` |
 | `stopped(data)` | `TStoppedEvent` |
@@ -400,6 +479,8 @@ import type {
   TPlayerAnalyticsEvent,
   TQosFrames,
   TQosHeartbeatPayload,
+  TAudioTrackChangedEventPayload,
+  TTextTrackChangedEventPayload,
 } from "@eyevinn/player-analytics-client-sdk-web";
 ```
 
@@ -413,6 +494,8 @@ import type {
 | `TPlayerAnalyticsEvent` | Union of all EPAS event types — re-exported from [`@eyevinn/player-analytics-specification`](https://github.com/Eyevinn/player-analytics-specification) |
 | `TQosFrames` | `{ droppedFrames?: number; totalFrames?: number }` — the QoS frame counts added to `heartbeat`/`stopped` payloads (EPAS >= 0.8.0) |
 | `TQosHeartbeatPayload` | `TQosFrames & { liveLatencyMs?: number }` — the full QoS `heartbeat` payload |
+| `TAudioTrackChangedEventPayload` | `{ enabled: boolean; language?: string; label?: string }` — payload for `reportAudioTrackChange()` (EPAS >= 0.9.0) |
+| `TTextTrackChangedEventPayload` | `{ enabled: boolean; language?: string; label?: string; kind?: "subtitles" \| "captions" }` — payload for `reportTextTrackChange()` (EPAS >= 0.9.0) |
 
 ## Development
 

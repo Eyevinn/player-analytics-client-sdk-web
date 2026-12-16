@@ -11,12 +11,14 @@ import {
   TQosHeartbeatPayload,
 } from "./utils/qos";
 import {
+  TAudioTrackChangedEventPayload,
   TBaseEvent,
   TBitrateChangedEventPayload,
   TErrorEventPayload,
   TEventType,
   THeartbeatEvent,
   TMetadataEventPayload,
+  TTextTrackChangedEventPayload,
   TWarningEventPayload,
   UUID,
 } from "@eyevinn/player-analytics-specification";
@@ -29,6 +31,23 @@ type TStoppedQosPayload = {
   droppedFrames?: number;
   totalFrames?: number;
 };
+
+// Minimal shape of the non-standard HTMLMediaElement.audioTracks API (present
+// on Safari / native HLS, absent on most MSE setups). Not in the DOM lib
+// typings, so declare only what the SDK reads. The selected track is the one
+// whose `enabled` is true.
+interface AudioTrackLike {
+  enabled: boolean;
+  language?: string;
+  label?: string;
+}
+
+interface AudioTrackListLike {
+  readonly length: number;
+  [index: number]: AudioTrackLike;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+}
 
 export interface IPlayerAnalyticsConnectorInitOptions {
   sessionId?: string;
@@ -80,6 +99,31 @@ export class PlayerAnalyticsConnector {
   // Only consulted when the eventsink has opted into the QoS payload (EPAS
   // >= MIN_QOS_EPAS_VERSION); see PlayerAnalytics.isQosMode().
   private qos = new QosTracker();
+
+  // Track-change detection (EPAS 0.9.0). The SDK watches the <video> element's
+  // textTracks (always) and audioTracks (where present — Safari/native HLS) and
+  // emits text_track_changed / audio_track_changed. Everything here only
+  // reaches the wire once the eventsink has opted in (EPAS >= 0.9.0); see
+  // PlayerAnalytics.isTracksMode(). All of it resets per session in load().
+  //
+  // Initial selection is reported once, right after `loaded`; after that only a
+  // real change is sent. These hold the last payload emitted per kind so a
+  // repeat of the same selection is de-duplicated (compared by value).
+  private lastTextTrackPayload: TTextTrackChangedEventPayload | null = null;
+  private lastAudioTrackPayload: TAudioTrackChangedEventPayload | null = null;
+  // Set true once the first manual report*TrackChange() call is made for a
+  // kind, which turns OFF automatic detection for that kind for the rest of the
+  // session so the two sources never double-count.
+  private manualTextTrackMode = false;
+  private manualAudioTrackMode = false;
+  // Automatic detection only starts responding to change/addtrack events after
+  // `loaded` (the initial selection is reported then); before that the handlers
+  // are inert so nothing is emitted during loading.
+  private tracksLoaded = false;
+  // The track lists the change/addtrack listeners are attached to, kept so they
+  // can be removed again (the element's own list objects, not this.player).
+  private textTrackList: TextTrackList | null = null;
+  private audioTrackList: AudioTrackListLike | null = null;
 
   constructor(eventsinkUrl: string, debug?: boolean, onError?: TOnSendError) {
     this.eventsinkUrl = eventsinkUrl;
@@ -136,11 +180,16 @@ export class PlayerAnalyticsConnector {
     // running totals.
     this.lastPlayhead = -1;
     this.qos.reset();
+    // Start a fresh track-detection session: drop any listeners from a previous
+    // load(), clear the last-sent payloads and the manual/loaded flags, then
+    // (re)attach to this element's track lists.
+    this.resetTrackDetection();
     this.playerAnalytics.loading({
       event: "loading",
       ...this.playbackState(),
     });
     this.initiateVideoEventFilter();
+    this.attachTrackListeners();
     this.registerUnloadListeners();
 
     // If the element is already playing by the time load() is called (e.g.
@@ -192,6 +241,9 @@ export class PlayerAnalyticsConnector {
         switch (event) {
           case FilteredMediaEvent.LOADED:
             eventType = "loaded";
+            // Report the initial track selection once playback is ready, then
+            // let change/addtrack listeners report real changes after this.
+            this.initializeTrackReporting();
             break;
           case FilteredMediaEvent.PLAYING:
             eventType = "playing";
@@ -414,6 +466,41 @@ export class PlayerAnalyticsConnector {
     });
   }
 
+  /**
+   * Manually report an audio-track change, for MSE players (hls.js, Shaka, …)
+   * that manage their own audio tracks off a non-native track list the SDK
+   * cannot observe. The first call turns OFF automatic audio detection for the
+   * rest of the session so the two sources never double-count. The same dedupe
+   * as automatic detection applies (a repeat of the last payload is dropped),
+   * and nothing is sent until the eventsink has opted in (EPAS >= 0.9.0).
+   */
+  public reportAudioTrackChange(payload: TAudioTrackChangedEventPayload) {
+    if (!this.initCalled) {
+      console.warn("[PlayerAnalyticsConnector] Analytics not initiated");
+      return;
+    }
+    // First manual call disables automatic audio detection for the session.
+    this.manualAudioTrackMode = true;
+    this.emitAudioTrackChange(payload);
+  }
+
+  /**
+   * Manually report a text-track (subtitle/caption) change, for MSE players
+   * that manage their own text tracks. Same semantics as
+   * reportAudioTrackChange: first call disables automatic text detection for
+   * the session, the same dedupe applies, and nothing is sent until the
+   * eventsink has opted in (EPAS >= 0.9.0).
+   */
+  public reportTextTrackChange(payload: TTextTrackChangedEventPayload) {
+    if (!this.initCalled) {
+      console.warn("[PlayerAnalyticsConnector] Analytics not initiated");
+      return;
+    }
+    // First manual call disables automatic text detection for the session.
+    this.manualTextTrackMode = true;
+    this.emitTextTrackChange(payload);
+  }
+
   public reportStop() {
     if (!this.initCalled) {
       console.warn("[PlayerAnalyticsConnector] Analytics not initiated");
@@ -528,6 +615,211 @@ export class PlayerAnalyticsConnector {
     }
   }
 
+  // --- Track-change detection (EPAS 0.9.0) -------------------------------
+
+  private handleTextTracksChange = () => {
+    this.reportAutomaticTextTrack();
+  };
+
+  private handleAudioTracksChange = () => {
+    this.reportAutomaticAudioTrack();
+  };
+
+  /**
+   * Clear all per-session track state and drop any listeners left over from a
+   * previous load(). Called at the start of each load() so a reused connector
+   * reports the next session's initial selection afresh.
+   */
+  private resetTrackDetection() {
+    this.detachTrackListeners();
+    this.lastTextTrackPayload = null;
+    this.lastAudioTrackPayload = null;
+    this.manualTextTrackMode = false;
+    this.manualAudioTrackMode = false;
+    this.tracksLoaded = false;
+  }
+
+  /**
+   * Attach change/addtrack listeners to the element's track lists. Text tracks
+   * are watched on every element; audio tracks only where the non-standard
+   * `audioTracks` list exists (Safari / native HLS). The listeners are inert
+   * until `loaded` (see tracksLoaded) so nothing is emitted during loading.
+   */
+  private attachTrackListeners() {
+    if (!this.player) return;
+
+    const textTracks = this.player.textTracks;
+    if (
+      textTracks &&
+      typeof textTracks.addEventListener === "function" &&
+      this.textTrackList !== textTracks
+    ) {
+      textTracks.addEventListener("change", this.handleTextTracksChange);
+      textTracks.addEventListener("addtrack", this.handleTextTracksChange);
+      this.textTrackList = textTracks;
+    }
+
+    const audioTracks = (
+      this.player as HTMLVideoElement & { audioTracks?: AudioTrackListLike }
+    ).audioTracks;
+    if (
+      audioTracks &&
+      typeof audioTracks.addEventListener === "function" &&
+      this.audioTrackList !== audioTracks
+    ) {
+      audioTracks.addEventListener("change", this.handleAudioTracksChange);
+      audioTracks.addEventListener("addtrack", this.handleAudioTracksChange);
+      this.audioTrackList = audioTracks;
+    }
+  }
+
+  private detachTrackListeners() {
+    if (
+      this.textTrackList &&
+      typeof this.textTrackList.removeEventListener === "function"
+    ) {
+      this.textTrackList.removeEventListener(
+        "change",
+        this.handleTextTracksChange
+      );
+      this.textTrackList.removeEventListener(
+        "addtrack",
+        this.handleTextTracksChange
+      );
+    }
+    this.textTrackList = null;
+
+    if (
+      this.audioTrackList &&
+      typeof this.audioTrackList.removeEventListener === "function"
+    ) {
+      this.audioTrackList.removeEventListener(
+        "change",
+        this.handleAudioTracksChange
+      );
+      this.audioTrackList.removeEventListener(
+        "addtrack",
+        this.handleAudioTracksChange
+      );
+    }
+    this.audioTrackList = null;
+  }
+
+  /**
+   * Report the initial selection for each kind, once, right after `loaded`.
+   * From here on the change/addtrack listeners report real changes (deduped
+   * against the payloads sent here).
+   */
+  private initializeTrackReporting() {
+    this.tracksLoaded = true;
+    this.reportAutomaticTextTrack();
+    this.reportAutomaticAudioTrack();
+  }
+
+  private reportAutomaticTextTrack() {
+    // Inert until `loaded`, and once a manual call has taken over this kind.
+    if (!this.tracksLoaded || this.manualTextTrackMode) return;
+    this.emitTextTrackChange(this.computeTextTrackPayload());
+  }
+
+  private reportAutomaticAudioTrack() {
+    if (!this.tracksLoaded || this.manualAudioTrackMode) return;
+    const payload = this.computeAudioTrackPayload();
+    // No native audioTracks list -> nothing automatic for audio.
+    if (payload === null) return;
+    this.emitAudioTrackChange(payload);
+  }
+
+  /**
+   * The currently selected text track as an EPAS payload. The selected track is
+   * the subtitles/captions track with mode === "showing" (chapters/metadata are
+   * ignored). Optional fields are included only when non-empty, so no payload
+   * ever carries a null or empty-string field. No showing track -> {enabled:false}.
+   */
+  private computeTextTrackPayload(): TTextTrackChangedEventPayload {
+    const textTracks = this.player?.textTracks;
+    if (textTracks) {
+      const length = textTracks.length || 0;
+      for (let i = 0; i < length; i++) {
+        const track = textTracks[i];
+        if (!track) continue;
+        const kind = track.kind;
+        if (kind !== "subtitles" && kind !== "captions") continue;
+        if (track.mode === "showing") {
+          const payload: TTextTrackChangedEventPayload = {
+            enabled: true,
+            kind,
+          };
+          if (track.language) payload.language = track.language;
+          if (track.label) payload.label = track.label;
+          return payload;
+        }
+      }
+    }
+    return { enabled: false };
+  }
+
+  /**
+   * The currently selected audio track as an EPAS payload, or null when the
+   * element has no native `audioTracks` list (so the caller emits nothing). The
+   * selected track is the one whose `enabled` is true. Optional fields are
+   * included only when non-empty. No enabled track -> {enabled:false}.
+   */
+  private computeAudioTrackPayload(): TAudioTrackChangedEventPayload | null {
+    const audioTracks = (
+      this.player as HTMLVideoElement & { audioTracks?: AudioTrackListLike }
+    )?.audioTracks;
+    if (!audioTracks) return null;
+    const length = audioTracks.length || 0;
+    for (let i = 0; i < length; i++) {
+      const track = audioTracks[i];
+      if (track && track.enabled) {
+        const payload: TAudioTrackChangedEventPayload = { enabled: true };
+        if (track.language) payload.language = track.language;
+        if (track.label) payload.label = track.label;
+        return payload;
+      }
+    }
+    return { enabled: false };
+  }
+
+  /**
+   * Emit a text_track_changed event, gated on the 0.9.0 handshake and deduped
+   * against the last payload sent for this kind. When the gate is closed nothing
+   * is sent and no state changes, keeping the wire byte-identical to pre-0.9.0.
+   */
+  private emitTextTrackChange(payload: TTextTrackChangedEventPayload) {
+    if (!this.initCalled) return;
+    if (!this.playerAnalytics.isTracksMode()) return;
+    if (this.samePayload(this.lastTextTrackPayload, payload)) return;
+    this.lastTextTrackPayload = payload;
+    this.playerAnalytics.textTrackChanged({
+      event: "text_track_changed",
+      ...this.playbackState(),
+      payload,
+    });
+  }
+
+  private emitAudioTrackChange(payload: TAudioTrackChangedEventPayload) {
+    if (!this.initCalled) return;
+    if (!this.playerAnalytics.isTracksMode()) return;
+    if (this.samePayload(this.lastAudioTrackPayload, payload)) return;
+    this.lastAudioTrackPayload = payload;
+    this.playerAnalytics.audioTrackChanged({
+      event: "audio_track_changed",
+      ...this.playbackState(),
+      payload,
+    });
+  }
+
+  // Structural equality for small flat track payloads, used to suppress a
+  // repeat of the same selection. Key order is stable (payloads are always
+  // built the same way), so a JSON compare is sufficient and cheap.
+  private samePayload(a: unknown, b: unknown): boolean {
+    if (a === null) return false;
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+
   private playbackState(): TBaseEvent {
     // Recording here keeps lastPlayhead current for every non-seeking event the
     // connector emits, so a subsequent `seeking` reports the pre-seek playhead.
@@ -615,6 +907,7 @@ export class PlayerAnalyticsConnector {
     this.stopInterval();
     this.removeUnloadListeners();
     this.detachAutoplayTerminalFallback();
+    this.detachTrackListeners();
     this.heartbeatInterval = null;
     this.lastPlayhead = -1;
     this.videoEventFilter && this.videoEventFilter.teardown();
@@ -633,6 +926,7 @@ export class PlayerAnalyticsConnector {
     this.playerAnalytics.destroy();
     this.removeUnloadListeners();
     this.detachAutoplayTerminalFallback();
+    this.detachTrackListeners();
     this.heartbeatInterval = null;
     this.lastPlayhead = -1;
     this.videoEventFilter && this.videoEventFilter.teardown();

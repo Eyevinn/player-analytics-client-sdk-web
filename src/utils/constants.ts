@@ -21,3 +21,10 @@ export const MIN_SDK_EPAS_VERSION = "0.7.0";
 // liveLatencyMs on heartbeat). The payload shape is new in EPAS 0.8.0; below
 // this the SDK sends heartbeat/stopped byte-for-byte identically to today.
 export const MIN_QOS_EPAS_VERSION = "0.8.0";
+
+// Minimum EPAS version an eventsink must advertise before the SDK emits the
+// audio_track_changed / text_track_changed events (new in EPAS 0.9.0). Below
+// this the gate is closed and the SDK sends nothing new — the wire stays
+// byte-for-byte identical to pre-0.9.0. The connector reads this via
+// PlayerAnalytics.isTracksMode().
+export const MIN_TRACKS_EPAS_VERSION = "0.9.0";
