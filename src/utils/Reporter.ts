@@ -7,6 +7,7 @@ import {
   HEARTBEAT_INTERVAL,
   MIN_QOS_EPAS_VERSION,
   MIN_SDK_EPAS_VERSION,
+  MIN_TRACKS_EPAS_VERSION,
   SDK_NAME,
   SDK_VERSION,
 } from "./constants";
@@ -68,6 +69,13 @@ export class Reporter {
   // connector reads this via PlayerAnalytics.isQosMode() to decide whether to
   // sample and attach QoS data — see doInit().
   private qosMode = false;
+  // "Tracks" mode: the eventsink advertised an EPAS version >=
+  // MIN_TRACKS_EPAS_VERSION (0.9.0) in its init response, so the SDK may emit
+  // the audio_track_changed / text_track_changed events. Stays false (the gate
+  // is closed, nothing new on the wire) when the eventsink advertises an older
+  // version, omits `epasVersion`, or init runs in debug mode. The connector
+  // reads this via PlayerAnalytics.isTracksMode() — see doInit().
+  private tracksMode = false;
 
   constructor(options: IReporterOptions) {
     this.debug = options.debug ?? false;
@@ -91,6 +99,14 @@ export class Reporter {
   // (and debug mode) keep heartbeat/stopped byte-identical to pre-QoS behaviour.
   public get isQosMode(): boolean {
     return this.qosMode;
+  }
+
+  // True once the eventsink has advertised EPAS >= MIN_TRACKS_EPAS_VERSION in
+  // its init response. The connector gates audio_track_changed /
+  // text_track_changed emission on this so that older sinks (and debug mode)
+  // keep the wire byte-identical to pre-0.9.0 behaviour.
+  public get isTracksMode(): boolean {
+    return this.tracksMode;
   }
 
   public async init(sessionId?: string): Promise<Record<string, unknown>> {
@@ -167,6 +183,12 @@ export class Reporter {
       this.qosMode = isEpasVersionAtLeast(
         initResponseJson.epasVersion,
         MIN_QOS_EPAS_VERSION
+      );
+      // Enable the track-changed events only for sinks that understand the
+      // 0.9.0 events; otherwise the gate stays closed (nothing new on the wire).
+      this.tracksMode = isEpasVersionAtLeast(
+        initResponseJson.epasVersion,
+        MIN_TRACKS_EPAS_VERSION
       );
 
       if ((this.state as ReporterState) === "destroyed") {

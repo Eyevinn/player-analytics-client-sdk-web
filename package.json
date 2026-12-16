@@ -61,6 +61,6 @@
   },
   "dependencies": {
     "@eyevinn/media-event-filter": "^3.4.1",
-    "@eyevinn/player-analytics-specification": "0.7.0"
+    "@eyevinn/player-analytics-specification": "0.9.0"
   }
 }

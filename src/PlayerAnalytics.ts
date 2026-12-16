@@ -1,5 +1,6 @@
 import {
   PlayerAnalyticsClientModule,
+  TAudioTrackChangedEvent,
   TBitrateChangedEvent,
   TBufferedEvent,
   TBufferingEvent,
@@ -14,6 +15,7 @@ import {
   TSeekedEvent,
   TSeekingEvent,
   TStoppedEvent,
+  TTextTrackChangedEvent,
   TWarningEvent,
 } from "@eyevinn/player-analytics-specification";
 import { HEARTBEAT_INTERVAL } from "./utils/constants";
@@ -64,6 +66,16 @@ export class PlayerAnalytics implements PlayerAnalyticsClientModule {
    */
   public isQosMode(): boolean {
     return this.analyticsReporter ? this.analyticsReporter.isQosMode : false;
+  }
+
+  /**
+   * Whether the eventsink advertised an EPAS version that understands the
+   * audio_track_changed / text_track_changed events (>= MIN_TRACKS_EPAS_VERSION).
+   * The connector reads this to decide whether to emit track events at all.
+   * False before init resolves and after destroy().
+   */
+  public isTracksMode(): boolean {
+    return this.analyticsReporter ? this.analyticsReporter.isTracksMode : false;
   }
 
   private ensureReporter(): boolean {
@@ -132,6 +144,16 @@ export class PlayerAnalytics implements PlayerAnalyticsClientModule {
   }
 
   public bitrateChanged(data: TBitrateChangedEvent): void {
+    if (!this.ensureReporter()) return;
+    this.analyticsReporter.send(data);
+  }
+
+  public audioTrackChanged(data: TAudioTrackChangedEvent): void {
+    if (!this.ensureReporter()) return;
+    this.analyticsReporter.send(data);
+  }
+
+  public textTrackChanged(data: TTextTrackChangedEvent): void {
     if (!this.ensureReporter()) return;
     this.analyticsReporter.send(data);
   }
